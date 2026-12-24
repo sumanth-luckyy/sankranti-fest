@@ -22,8 +22,17 @@ service cloud.firestore {
         && (!('role' in adminDoc()) || adminDoc().role == 'super_admin');
     }
 
+    // Allows Super Admins and active Admins who have registrations management permission
+    function canManageRegistrations() {
+      return isSuperAdmin()
+        || (
+          isAdmin()
+          && (!('permissions' in adminDoc()) || adminDoc().permissions.registrations == true)
+        );
+    }
+
     // Strict schema & value validation for public registration creates
-    // Prevents spoofing status, passGenerated, sheetsSyncStatus, or adding arbitrary fields.
+    // Prevents spoofing status, passGenerated, or adding arbitrary fields.
     function validRegistrationCreate(registrationId) {
       let data = request.resource.data;
       return data.keys().hasOnly([
@@ -46,8 +55,8 @@ service cloud.firestore {
         && data.eventName is string && data.eventName.size() >= 2 && data.eventName.size() <= 80
         && data.status == 'confirmed'
         && data.passGenerated == false
-        && data.sheetsSyncStatus == 'pending'
-        && data.sheetsSyncAttempts == 0;
+        && (!('sheetsSyncStatus' in data) || data.sheetsSyncStatus == 'pending')
+        && (!('sheetsSyncAttempts' in data) || data.sheetsSyncAttempts == 0);
     }
 
     // Public read of festival event & settings; admin-only writes
@@ -76,7 +85,8 @@ service cloud.firestore {
     match /registrations/{registrationId} {
       allow create: if !exists(/databases/$(database)/documents/registrations/$(registrationId))
         && validRegistrationCreate(registrationId);
-      allow read, delete: if isAdmin();
+      allow read: if isAdmin();
+      allow delete: if canManageRegistrations();
       allow update: if isAdmin()
         || (
           resource.data.passGenerated == false
@@ -96,7 +106,8 @@ service cloud.firestore {
         && request.resource.data.registrationId.matches('^SKT27-[A-Z0-9]{6}$')
         && request.resource.data.eventName is string
         && request.resource.data.status == 'confirmed';
-      allow update, delete: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if canManageRegistrations();
     }
 
     // Atomic duplicate-prevention lock docs:
@@ -110,7 +121,8 @@ service cloud.firestore {
         && request.resource.data.registrationId is string
         && request.resource.data.registrationId.matches('^SKT27-[A-Z0-9]{6}$')
         && request.resource.data.eventId == 'kite-flying';
-      allow list, update, delete: if isAdmin();
+      allow list, update: if isAdmin();
+      allow delete: if canManageRegistrations();
     }
 
     // Default deny for everything else

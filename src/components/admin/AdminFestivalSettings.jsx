@@ -13,7 +13,6 @@ export default function AdminFestivalSettings({ settings, onRefresh }) {
     eventTime: settings.eventTime || '09:00',
     timezone: 'Asia/Kolkata',
     venue: settings.venue || 'College Grounds',
-    googleSheetUrl: settings.googleSheetUrl || '',
   });
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -39,14 +38,6 @@ export default function AdminFestivalSettings({ settings, onRefresh }) {
       setFeedback({ type: 'error', text: 'Invalid date or time combination.' });
       return;
     }
-    if (form.googleSheetUrl.trim()) {
-      try {
-        new URL(form.googleSheetUrl.trim());
-      } catch {
-        setFeedback({ type: 'error', text: 'Google Sheets Report URL must be a valid https:// URL.' });
-        return;
-      }
-    }
 
     setSaving(true);
     try {
@@ -61,7 +52,6 @@ export default function AdminFestivalSettings({ settings, onRefresh }) {
         eventDateLabel: displayDate.dateLabel,
         eventDayLabel: displayDate.dayLabel,
         venue: form.venue.trim() || 'College Grounds',
-        googleSheetUrl: form.googleSheetUrl.trim(),
       });
       setFeedback({
         type: 'success',
@@ -233,20 +223,6 @@ export default function AdminFestivalSettings({ settings, onRefresh }) {
               type="text"
               value={form.tagline}
               onChange={(e) => setForm({ ...form, tagline: e.target.value })}
-              className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm"
-            />
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-3">
-            <label htmlFor="fs-sheet" className="block text-[11px] font-semibold uppercase tracking-wide text-slate-600 mb-1">
-              Google Sheets Report URL (Admin access link only)
-            </label>
-            <input
-              id="fs-sheet"
-              type="url"
-              placeholder="https://docs.google.com/spreadsheets/d/..."
-              value={form.googleSheetUrl}
-              onChange={(e) => setForm({ ...form, googleSheetUrl: e.target.value })}
               className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm"
             />
           </div>

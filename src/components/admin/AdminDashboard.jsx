@@ -5,7 +5,7 @@ import {
   BarChart3,
   Users,
   QrCode,
-  RefreshCw,
+  Database,
   FileSpreadsheet,
   CalendarClock,
   PhoneCall,
@@ -34,7 +34,7 @@ const ALL_TABS = [
   { id: 'overview', label: 'Overview', icon: BarChart3, perm: 'overview' },
   { id: 'registrations', label: 'Registrations', icon: Users, perm: 'registrations' },
   { id: 'scanner', label: 'QR Verify', icon: QrCode, perm: 'scanner' },
-  { id: 'sheets', label: 'Sheets Sync', icon: RefreshCw, perm: 'sheets' },
+  { id: 'data', label: 'Data Management', icon: Database, perm: 'data' },
   { id: 'exports', label: 'Excel Export', icon: FileSpreadsheet, perm: 'exports' },
   { id: 'festival', label: 'Festival Settings', icon: CalendarClock, perm: 'festivalSettings' },
   { id: 'contact', label: 'Contact Settings', icon: PhoneCall, perm: 'contactSettings' },
@@ -47,7 +47,11 @@ export default function AdminDashboard({ user, adminProfile }) {
   const visibleTabs = useMemo(() => {
     if (isSuperAdmin) return ALL_TABS;
     const perms = adminProfile?.permissions || {};
-    return ALL_TABS.filter((t) => !t.superAdminOnly && perms[t.perm] !== false && Boolean(perms[t.perm]));
+    return ALL_TABS.filter((t) => {
+      if (t.superAdminOnly) return false;
+      if (t.id === 'data') return Boolean(perms.registrations || perms.exports);
+      return perms[t.perm] !== false && Boolean(perms[t.perm]);
+    });
   }, [isSuperAdmin, adminProfile]);
 
   const [tab, setTab] = useState(() => visibleTabs[0]?.id || 'overview');
@@ -160,10 +164,16 @@ export default function AdminDashboard({ user, adminProfile }) {
         )}
 
         {tab === 'overview' && <AdminOverview registrations={registrations} events={events} />}
-        {tab === 'registrations' && <AdminRegistrations registrations={registrations} events={events} />}
+        {tab === 'registrations' && (
+          <AdminRegistrations
+            registrations={registrations}
+            events={events}
+            canDelete={isSuperAdmin || adminProfile?.permissions?.registrations !== false}
+          />
+        )}
         {tab === 'scanner' && <AdminQRScanner />}
-        {tab === 'sheets' && (
-          <AdminDataManagement registrations={registrations} events={events} settings={settings} />
+        {tab === 'data' && (
+          <AdminDataManagement registrations={registrations} events={events} />
         )}
         {tab === 'exports' && <AdminExcelExport registrations={registrations} />}
         {tab === 'festival' && <AdminFestivalSettings settings={settings} onRefresh={loadConfig} />}

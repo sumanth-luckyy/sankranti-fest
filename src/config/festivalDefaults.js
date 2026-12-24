@@ -21,15 +21,13 @@ export const DEFAULT_FESTIVAL_SETTINGS = {
   primaryPhone: '',
   secondaryPhone: '',
   email: '',
-  address: 'Rama Chandra College of Engineering, Eluru, Andhra Pradesh',
+  address: 'RCE,Eluru, Andhra Pradesh',
   mapUrl: '',
   instagramUrl: '',
   youtubeUrl: '',
   otherSocialUrl: '',
   otherSocialLabel: '',
   officeHours: '',
-  // Admin-only reporting link
-  googleSheetUrl: '',
 };
 
 /**

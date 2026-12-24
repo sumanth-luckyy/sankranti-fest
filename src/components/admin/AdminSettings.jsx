@@ -39,7 +39,6 @@ export default function AdminSettings({ settings, onRefresh }) {
     ['altPhone', 'Alternate Phone'],
     ['officeHours', 'Office Hours'],
     ['mapUrl', 'Google Maps URL'],
-    ['googleSheetUrl', 'Google Sheets Report URL (Admin link only)'],
   ];
 
   return (

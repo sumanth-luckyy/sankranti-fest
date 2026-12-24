@@ -1,29 +1,10 @@
-const { onDocumentCreated, onDocumentUpdated } = require('firebase-functions/v2/firestore');
+const { onDocumentUpdated } = require('firebase-functions/v2/firestore');
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
-const { defineSecret } = require('firebase-functions/params');
 const admin = require('firebase-admin');
 const crypto = require('crypto');
 
 admin.initializeApp();
 const db = admin.firestore();
-
-// Stored strictly in Firebase Secret Manager — NEVER exposed in frontend code
-const GOOGLE_SHEETS_WEBHOOK_URL = defineSecret('GOOGLE_SHEETS_WEBHOOK_URL');
-const GOOGLE_SHEETS_SYNC_SECRET = defineSecret('GOOGLE_SHEETS_SYNC_SECRET');
-
-function formatDateIST(ts) {
-  if (!ts) return new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-  const date = typeof ts.toDate === 'function' ? ts.toDate() : new Date(ts);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 async function assertSuperAdmin(request) {
   if (!request.auth) {
@@ -39,89 +20,6 @@ async function assertSuperAdmin(request) {
     throw new HttpsError('permission-denied', 'Only Super Admins can manage admin accounts.');
   }
   return { uid: request.auth.uid, data: snap.data() };
-}
-
-async function pushRecordToSheets(registrationId, data) {
-  const webhookUrl = GOOGLE_SHEETS_WEBHOOK_URL.value();
-  const syncSecret = GOOGLE_SHEETS_SYNC_SECRET.value();
-
-  if (!webhookUrl || !syncSecret) {
-    throw new Error('Google Sheets webhook secrets are not configured on Cloud Functions.');
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-
-  try {
-    const response = await fetch(webhookUrl, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        secret: syncSecret,
-        registration: {
-          registrationId: data.registrationId || registrationId,
-          fullName: data.fullName || '',
-          rollNumber: data.rollNumber || '',
-          department: data.department || '',
-          academicYear: data.academicYear || '',
-          phone: data.phone || '',
-          email: data.email || '',
-          eventName: data.eventName || '',
-          registrationDate: formatDateIST(data.createdAt),
-          status: String(data.status || 'confirmed').replace(/_/g, ' ').toUpperCase(),
-        },
-      }),
-    });
-
-    const contentType = String(response.headers.get('content-type') || '');
-    const rawText = await response.text();
-    let result = {};
-    try {
-      result = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      if (contentType.includes('text/html') || rawText.trim().startsWith('<')) {
-        throw new Error(
-          'Apps Script returned HTML instead of JSON. Ensure Web App access is set to "Anyone" and URL ends with /exec.'
-        );
-      }
-      throw new Error(`Apps Script returned invalid response (HTTP ${response.status}).`);
-    }
-    if (!response.ok || result.ok !== true) {
-      throw new Error(result.error || `Webhook responded with HTTP ${response.status}`);
-    }
-    if (result.action !== 'inserted' && result.action !== 'updated') {
-      throw new Error('Google Sheets webhook did not confirm row write.');
-    }
-    return result;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function syncSingleDocument(registrationId, data) {
-  const ref = db.collection('registrations').doc(registrationId);
-  const attempts = (Number(data.sheetsSyncAttempts) || 0) + 1;
-
-  try {
-    await pushRecordToSheets(registrationId, data);
-    await ref.update({
-      sheetsSyncStatus: 'synced',
-      sheetsSyncAttempts: attempts,
-      sheetsSyncError: null,
-      sheetsSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    return { registrationId, status: 'synced' };
-  } catch (err) {
-    const errMsg = String(err && err.message ? err.message : err).slice(0, 300);
-    await ref.update({
-      sheetsSyncStatus: 'failed',
-      sheetsSyncAttempts: attempts,
-      sheetsSyncError: errMsg,
-    });
-    return { registrationId, status: 'failed', error: errMsg };
-  }
 }
 
 // 0. Trusted server-side public registration (Admin SDK transaction — no client rules needed!)
@@ -195,10 +93,6 @@ exports.registerParticipantPublic = onCall(async (request) => {
       status: 'confirmed',
       passGenerated: false,
       passGeneratedAt: null,
-      sheetsSyncStatus: 'pending',
-      sheetsSyncAttempts: 0,
-      sheetsSyncError: null,
-      sheetsSyncedAt: null,
       createdAt: now,
       updatedAt: now,
       checkedInAt: null,
@@ -244,26 +138,9 @@ exports.verifyRegistrationPublic = onCall(async (request) => {
   };
 });
 
-// 2. Automatic Google Sheets sync on registration create
-exports.syncRegistrationToSheets = onDocumentCreated(
-  {
-    document: 'registrations/{registrationId}',
-    secrets: [GOOGLE_SHEETS_WEBHOOK_URL, GOOGLE_SHEETS_SYNC_SECRET],
-    retry: true,
-  },
-  async (event) => {
-    const snap = event.data;
-    if (!snap) return;
-    await syncSingleDocument(event.params.registrationId, snap.data());
-  }
-);
-
-// 3. Keep Google Sheets status & publicPasses mirror in sync when admin updates status
-exports.syncRegistrationStatusToSheets = onDocumentUpdated(
-  {
-    document: 'registrations/{registrationId}',
-    secrets: [GOOGLE_SHEETS_WEBHOOK_URL, GOOGLE_SHEETS_SYNC_SECRET],
-  },
+// 2. Keep publicPasses verification mirror in sync when admin updates status
+exports.syncPublicPassOnStatusChange = onDocumentUpdated(
+  { document: 'registrations/{registrationId}' },
   async (event) => {
     const before = event.data?.before?.data();
     const after = event.data?.after?.data();
@@ -279,55 +156,10 @@ exports.syncRegistrationStatusToSheets = onDocumentUpdated(
       },
       { merge: true }
     );
-
-    await syncSingleDocument(event.params.registrationId, after);
   }
 );
 
-// 4. Admin-only Google Sheets retry callable
-exports.retrySheetsSync = onCall(
-  { secrets: [GOOGLE_SHEETS_WEBHOOK_URL, GOOGLE_SHEETS_SYNC_SECRET] },
-  async (request) => {
-    if (!request.auth) throw new HttpsError('unauthenticated', 'Authentication required.');
-    const adminDoc = await db.collection('admins').doc(request.auth.uid).get();
-    if (!adminDoc.exists || adminDoc.data()?.active === false) {
-      throw new HttpsError('permission-denied', 'Admin privileges required.');
-    }
-
-    const requestedIds = Array.isArray(request.data?.registrationIds)
-      ? request.data.registrationIds.filter((id) => typeof id === 'string' && id.trim())
-      : [];
-
-    let targets = [];
-    if (requestedIds.length > 0) {
-      const snaps = await Promise.all(
-        requestedIds.slice(0, 50).map((id) => db.collection('registrations').doc(id).get())
-      );
-      targets = snaps.filter((s) => s.exists).map((s) => ({ id: s.id, data: s.data() }));
-    } else {
-      const snap = await db
-        .collection('registrations')
-        .where('sheetsSyncStatus', 'in', ['failed', 'pending'])
-        .limit(50)
-        .get();
-      targets = snap.docs.map((d) => ({ id: d.id, data: d.data() }));
-    }
-
-    const results = [];
-    for (const item of targets) {
-      results.push(await syncSingleDocument(item.id, item.data));
-    }
-
-    return {
-      processed: results.length,
-      synced: results.filter((r) => r.status === 'synced').length,
-      failed: results.filter((r) => r.status === 'failed').length,
-      results,
-    };
-  }
-);
-
-// 5. Super Admin RBAC: Create a new Admin account securely via Admin SDK
+// 3. Super Admin RBAC: Create a new Admin account securely via Admin SDK
 // NEVER stores passwords in Firestore! Generates a password-reset link for the new admin.
 exports.createAdminUser = onCall(async (request) => {
   const caller = await assertSuperAdmin(request);
@@ -341,7 +173,6 @@ exports.createAdminUser = onCall(async (request) => {
         overview: true,
         registrations: true,
         scanner: true,
-        sheets: false,
         exports: false,
         festivalSettings: false,
         contactSettings: false,
@@ -385,7 +216,6 @@ exports.createAdminUser = onCall(async (request) => {
             overview: true,
             registrations: true,
             scanner: true,
-            sheets: true,
             exports: true,
             festivalSettings: true,
             contactSettings: true,

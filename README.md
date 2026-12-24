@@ -4,7 +4,7 @@
 
 ### *Fly High. Celebrate Higher.*
 
-A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web platform built for college event management — combining real-time **3D flying kite animations**, **Firebase Firestore registration**, **QR digital event passes (PDF)**, **public mobile-camera verification**, **automatic Google Sheets synchronization**, **Excel export**, and a **role-based Admin Dashboard**.
+A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web platform built for college event management — combining real-time **3D flying kite animations**, **Firebase Firestore registration**, **QR digital event passes (PDF)**, **public mobile-camera verification**, **Excel export**, and a **role-based Admin Dashboard**.
 
 <br />
 
@@ -14,11 +14,11 @@ A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web 
 ![Three.js](https://img.shields.io/badge/Three.js-0.169-000000?style=for-the-badge&logo=three.js&logoColor=white)
 ![Framer Motion](https://img.shields.io/badge/Framer_Motion-11-FF0055?style=for-the-badge&logo=framer&logoColor=white)
 ![Firebase](https://img.shields.io/badge/Firebase-11-FFCA28?style=for-the-badge&logo=firebase&logoColor=black)
-![Google Sheets](https://img.shields.io/badge/Google_Sheets-Apps_Script-34A853?style=for-the-badge&logo=googlesheets&logoColor=white)
+![SheetJS](https://img.shields.io/badge/Excel_Export-SheetJS-217346?style=for-the-badge&logo=microsoftexcel&logoColor=white)
 
 <br />
 
-[Overview](#-project-overview) • [Features](#-key-features) • [Tech Stack](#-technology-stack) • [Architecture](#-project-architecture) • [Local Setup](#-installation--local-setup) • [Firebase](#-firebase-configuration) • [Google Sheets](#-google-sheets-integration) • [Admin Guide](#-admin-dashboard-guide) • [QR Verification](#-qr-verification-guide) • [Deployment](#-deployment-vercel) • [Security](#-security)
+[Overview](#-project-overview) • [Features](#-key-features) • [Tech Stack](#-technology-stack) • [Architecture](#-project-architecture) • [Local Setup](#-installation--local-setup) • [Firebase](#-firebase-configuration) • [Admin Guide](#-admin-dashboard-guide) • [QR Verification](#-qr-verification-guide) • [Deployment](#-deployment-vercel) • [Security](#-security)
 
 </div>
 
@@ -30,7 +30,7 @@ A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web 
 
 ### What It Solves
 - **For Participants:** Experience a vibrant royal-blue-to-golden-sunset festival sky with live 3D kites synchronized to scroll progress, learn about Makar Sankranti traditions and safety rules, register for **Kite Flying** in seconds, receive a unique Registration ID (`SKT27-XXXXXX`), and download a crisp PDF Digital Event Pass with a scannable QR verification code.
-- **For Organizers & Admins:** Manage participant registrations, prevent duplicate entries automatically, scan/verify QR passes at entry gates, export filtered `.xlsx` reports, monitor automatic Google Sheets synchronization, update the live countdown timer (`Asia/Kolkata`) and contact details with zero code changes, and delegate role-based access to co-admins.
+- **For Organizers & Admins:** Manage participant registrations, prevent duplicate entries automatically, scan/verify QR passes at entry gates, export filtered `.xlsx` reports, update the live countdown timer (`Asia/Kolkata`) and contact details with zero code changes, and delegate role-based access to co-admins.
 
 ---
 
@@ -44,8 +44,8 @@ A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web 
 | **Registration System** | Validates Full Name, Roll Number, Department (including `CSE (Cyber Security)`), Academic Year, Phone Number, and Email Address. Atomic Firestore transaction + deterministic lock documents prevent duplicate registrations by roll number or email for the same event. Synchronous double-submit guard prevents duplicate clicks. Never displays fake success messages when Firebase is unconfigured. |
 | **Digital Pass & PDF** | Automatically generates a unique opaque Registration ID (`SKT27-XXXXXX`), encodes a public verification URL (`/verify/:id`) in a high-res PNG QR code (`errorCorrectionLevel: H`), displays a responsive pass card (Name, ID, Roll Number, Department, Academic Year, Event, Issued Date, Venue, Status, QR), and exports a compressed vector PDF via `jsPDF`. |
 | **Public QR Verification** | Scanning a pass QR with any mobile camera opens `/verify/:id` (no login required), verifies against the non-PII `publicPasses/{id}` mirror (with Cloud Function fallback `verifyRegistrationPublic`), and shows **`VERIFIED`**, **`Registration Cancelled`**, or **`Registration Not Found`** without exposing phone numbers, emails, names, or roll numbers. |
-| **Admin Dashboard (`/admin`)** | Protected by Firebase Auth + Firestore RBAC (`super_admin` and `admin` roles with granular tab permissions). Organized into **8 dedicated sections**: Dashboard Overview (KPIs & charts), Registration Management, QR Verify Scanner (camera + image upload + manual ID), Google Sheets Synchronization Monitor, Excel Export, Festival Settings (countdown date/time picker + live preview), Contact Information Settings, and Admin Management (Super Admin only). |
-| **Data & Reporting** | Automatic backend Google Sheets sync (`Columns A–J`) via Firebase Cloud Functions v2 + idempotent Google Apps Script webhook, failure tracking with retry support, and formatted `.xlsx` Excel export filtered by department, status, and date range. |
+| **Admin Dashboard (`/admin`)** | Protected by Firebase Auth + Firestore RBAC (`super_admin` and `admin` roles with granular tab permissions). Organized into **8 dedicated sections**: Dashboard Overview (KPIs & charts), Registration Management, QR Verify Scanner (camera + image upload + manual ID), Registration Data Management, Excel Export, Festival Settings (countdown date/time picker + live preview), Contact Information Settings, and Admin Management (Super Admin only). |
+| **Data & Reporting** | Firebase Firestore as the primary database, with formatted `.xlsx` Excel export filtered by event, department, status, and date range. |
 
 > **Note:** All background/ambient audio has been intentionally removed from the application.
 
@@ -78,8 +78,7 @@ A cinematic, interactive, scroll-reactive **Makar Sankranti Kite Festival** web 
 | Technology | Version / Runtime | Purpose |
 |---|---|---|
 | **Firebase Web SDK** | `^11.1.0` | Authentication, Cloud Firestore, Callable Cloud Functions |
-| **Firebase Cloud Functions v2** | Node.js `20` (`firebase-functions ^6.0.1`, `firebase-admin ^12.6.0`) | Google Sheets sync triggers/retry, RBAC admin management, public verification fallback |
-| **Google Apps Script** | Web App (`google-sheets/Code.gs`) | Secret-verified, lock-protected, idempotent row upsert into Google Sheets |
+| **Firebase Cloud Functions v2** | Node.js `20` (`firebase-functions ^6.0.1`, `firebase-admin ^12.6.0`) | Server-side registration, publicPass status mirror, RBAC admin management, public verification fallback |
 | **Typography** | Google Fonts (`Poppins`, `Lobster Two`) | Body/UI sans-serif & sculpted festival display title |
 
 ---
@@ -103,10 +102,7 @@ sankranti-fest/
 │       └── event-kite-flying.jpg       # Flagship Kite Flying event photo
 ├── functions/
 │   ├── package.json                    # Cloud Functions v2 dependencies (Node 20)
-│   └── index.js                        # Sheets sync triggers, retry callable, verify callable, RBAC admin APIs
-├── google-sheets/
-│   ├── Code.gs                         # Idempotent Google Apps Script webhook (Columns A–J)
-│   └── SETUP.md                        # Step-by-step Google Sheets & Secrets guide
+│   └── index.js                        # Registration callable, publicPass status mirror, verify callable, RBAC admin APIs
 └── src/
     ├── main.jsx                        # React root mount
     ├── App.jsx                         # Router (/, /verify/:id, /admin) with lazy loading
@@ -217,7 +213,7 @@ VITE_FIREBASE_FUNCTIONS_REGION=us-central1
    - Copy the generated **User UID**.
    - In **Firestore Database**, create collection `admins` → Document ID = **`<your-User-UID>`** → field `active` = `true` (`boolean`). *(An existing `admins/{uid}` document with `active: true` and no `role` field is automatically treated as the protected primary `super_admin`.)*
 7. **Deploy Cloud Functions *(optional, requires Blaze plan)*:**
-   Needed for automatic Google Sheets synchronization, admin-only retry calls, RBAC admin account creation (`createAdminUser` / `updateAdminUser` / `removeAdminUser`), and the `verifyRegistrationPublic` fallback.
+   Needed for server-side registration (`registerParticipantPublic`), `publicPasses` status mirroring, RBAC admin account creation (`createAdminUser` / `updateAdminUser` / `removeAdminUser`), and the `verifyRegistrationPublic` fallback.
    ```bash
    cd functions
    npm install
@@ -228,49 +224,12 @@ VITE_FIREBASE_FUNCTIONS_REGION=us-central1
 ### Firestore Collections Used
 | Collection / Doc | Access | Purpose |
 |---|---|---|
-| `settings/festival` | Public read, Admin write | Countdown date/time (`Asia/Kolkata`), venue, contact info, social URLs, Google Sheet URL |
+| `settings/festival` | Public read, Admin write | Countdown date/time (`Asia/Kolkata`), venue, contact info, social URLs |
 | `events/kite-flying` | Public read, Admin write | Single flagship event definition |
-| `registrations/{id}` | Public validated create, Admin read/update/delete | Full private participant record + `passGenerated` + `sheetsSync*` status |
+| `registrations/{id}` | Public validated create, Admin read/update/delete | Full private participant record + `passGenerated` status |
 | `publicPasses/{id}` | Public `get` only (`list` denied), Admin update | Non-PII verification mirror (`registrationId`, `eventName`, `status`, `updatedAt`) |
 | `registrationLocks/{key}` | Public `get` / create-if-absent, Admin manage | Atomic duplicate prevention per roll number/email & event |
 | `admins/{uid}` | Owner `get` / Super Admin list, **No client writes** | RBAC role, permissions, active flag, protected status |
-
----
-
-## 📊 Google Sheets Integration
-
-Firebase Firestore remains the **primary source of truth**; Google Sheets serves as an automatically synchronized reporting spreadsheet using a **zero-secret-in-frontend** architecture.
-
-### Sync Flow
-```text
-Registration Form → Atomic Firestore Transaction (registrations/{id} + publicPasses/{id})
-                  → Cloud Function v2 (syncRegistrationToSheets)
-                  → Secret-Verified Google Apps Script Web App (google-sheets/Code.gs)
-                  → Google Sheet (Columns A–J, upserted by Registration ID)
-```
-
-### Sheet Schema (Columns A–J)
-| A | B | C | D | E | F | G | H | I | J |
-|---|---|---|---|---|---|---|---|---|---|
-| Registration ID | Full Name | Roll Number | Department | Academic Year | Phone Number | Email | Selected Event | Registration Date | Registration Status |
-
-### Setup Summary *(full guide in [`google-sheets/SETUP.md`](google-sheets/SETUP.md))*
-1. Create a Google Sheet and open **Extensions → Apps Script**.
-2. Paste `google-sheets/Code.gs` and set **Script Properties**: `SYNC_SECRET` (strong random token) and `SHEET_NAME` (`Registrations`).
-3. Deploy as a **Web app** (*Execute as: Me*, *Who has access: Anyone* — requests are verified by `SYNC_SECRET` and serialized via `LockService`).
-4. Save secrets in **Firebase Secret Manager** (never in frontend env files):
-   ```bash
-   firebase functions:secrets:set GOOGLE_SHEETS_WEBHOOK_URL
-   firebase functions:secrets:set GOOGLE_SHEETS_SYNC_SECRET
-   firebase deploy --only functions
-   ```
-5. Paste the spreadsheet's browser URL into **Admin Console → Festival Settings → Google Sheets Report URL** so admins can open it straight from **Sheets Sync**.
-
-### Failure Handling & Idempotency
-- If Google Sheets is temporarily unreachable, the Firestore registration is **never lost**.
-- The Cloud Function records `sheetsSyncStatus: "failed"`, increments `sheetsSyncAttempts`, and saves the error message.
-- Clicking **Retry** in **Admin → Sheets Sync** invokes `retrySheetsSync`, and `Code.gs` searches Column A first — updating in-place rather than creating duplicate rows.
-- Status updates (`checked_in`, `cancelled`) trigger `syncRegistrationStatusToSheets` to keep Column J current.
 
 ---
 
@@ -283,9 +242,9 @@ Navigate to **`/admin`** and sign in with an authorized Firebase Authentication 
 | **Overview** | `overview` | KPI cards, registration trend chart, department breakdown |
 | **Registrations** | `registrations` | Search, filter by department/status, view details modal, update status |
 | **QR Verify** | `scanner` | Live camera scanner (`jsQR`), upload QR screenshot, manual ID lookup, one-click Check In |
-| **Sheets Sync** | `sheets` | Monitor `Synced` / `Pending` / `Failed` counts, error details, individual or bulk Retry, Google Sheet link |
+| **Data Management** | `registrations` or `exports` | Firestore KPIs, custom Excel export builder, and live registration summary table |
 | **Excel Export** | `exports` | Download all or filtered `.xlsx` spreadsheets by department, status, and date range |
-| **Festival Settings** | `festivalSettings` | Update festival name, venue, **countdown date & time (`Asia/Kolkata`)** with live preview, Google Sheet URL, and safe obsolete-event cleanup |
+| **Festival Settings** | `festivalSettings` | Update festival name, venue, **countdown date & time (`Asia/Kolkata`)** with live preview, and safe obsolete-event cleanup |
 | **Contact Settings** | `contactSettings` | Edit college name, organizer, contact person, phones, email, address, map URL, Instagram, YouTube, and other social links (validated; optional fields can stay blank) |
 | **Admin Management** | **Super Admin only** | Add new admins (no passwords stored in Firestore; returns one-time setup link), assign granular permissions, activate/deactivate, or remove access (primary owner protected) |
 
@@ -361,13 +320,12 @@ Add captured screenshots of your live deployment to `docs/screenshots/` and link
 - **Firebase Authentication & RBAC:** `/admin` requires an authenticated Firebase user with an active `admins/{uid}` document; role (`super_admin` vs `admin`) and granular permissions control access.
 - **Firestore Security Rules (`firestore.rules`):** Client SDK writes to `admins/{uid}` are blocked (`allow write: if false`). Full `registrations` records are readable/updatable/deletable only by active admins (with a narrow create validation rule and safe `passGenerated: true` update exception).
 - **Non-PII QR & Public Verification:** QR codes carry only the verification URL and opaque `SKT27-XXXXXX` ID. `publicPasses/{id}` allows single-doc `get` only (`allow list: if false`) and stores zero personal data.
-- **Server-Side Secrets Only:** Google Sheets webhook URL, sync secret, and Firebase Admin SDK operations live strictly inside Firebase Cloud Functions v2 / Secret Manager — never in frontend bundles.
+- **Server-Side Admin Operations:** Firebase Admin SDK operations live strictly inside Firebase Cloud Functions v2 — never in frontend bundles.
 - **Admin Lifecycle Safety:** Passwords are never stored in Firestore; new admins receive a one-time password setup link. The primary Super Admin cannot be deactivated, demoted, or removed.
 - **Environment Protection:** `.env.local` is ignored by `.gitignore`.
 
 ### Production Recommendations
 - Enable **Firebase App Check** to protect Firestore and callable Cloud Functions from automated abuse.
-- Rotate `GOOGLE_SHEETS_SYNC_SECRET` periodically and restrict Google Sheet sharing access to trusted organizers only.
 - Regularly verify `firestore.rules` after any schema updates and test on Firebase Emulators before deploying.
 
 ---
@@ -396,4 +354,4 @@ No `LICENSE` file is currently included in this repository. All rights remain un
 ## 🙏 Acknowledgements
 
 - Built for the **Sankranti Fest 2027** celebration at **Rama Chandra College of Engineering**.
-- Powered by the open-source ecosystem: **React**, **Vite**, **Tailwind CSS**, **Three.js**, **React Three Fiber**, **Framer Motion**, **Lucide Icons**, **Recharts**, **QRCode**, **jsPDF**, **jsQR**, **SheetJS (`xlsx`)**, **Firebase**, and **Google Apps Script**.
+- Powered by the open-source ecosystem: **React**, **Vite**, **Tailwind CSS**, **Three.js**, **React Three Fiber**, **Framer Motion**, **Lucide Icons**, **Recharts**, **QRCode**, **jsPDF**, **jsQR**, **SheetJS (`xlsx`)**, and **Firebase**.

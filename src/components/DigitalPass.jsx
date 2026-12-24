@@ -102,7 +102,6 @@ export default function DigitalPass({ registration, settings, onRegisterAnother,
 
   const rawStatus = String(registration.status || 'confirmed').toLowerCase();
   const statusLabel = isPreview ? 'PREVIEW ONLY' : rawStatus.replace('_', ' ').toUpperCase();
-  const syncStatus = String(registration.sheetsSyncStatus || 'pending').toLowerCase();
 
   return (
     <motion.div
@@ -326,19 +325,6 @@ export default function DigitalPass({ registration, settings, onRegisterAnother,
               <ShieldCheck className="h-3 w-3 text-emerald-300" />
               Opens public verification link (ID only)
             </p>
-            {syncStatus && (
-              <span
-                className={`mt-2.5 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                  syncStatus === 'synced'
-                    ? 'bg-emerald-500/20 border-emerald-300/40 text-emerald-200'
-                    : syncStatus === 'failed'
-                    ? 'bg-amber-500/20 border-amber-300/40 text-amber-200'
-                    : 'bg-white/10 border-white/15 text-sky-100'
-                }`}
-              >
-                Sheet Sync: {syncStatus.toUpperCase()}
-              </span>
-            )}
           </div>
         </div>
       </div>

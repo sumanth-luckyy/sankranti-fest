@@ -38,7 +38,6 @@ export default function RegistrationSection({ events, settings, preselectedEvent
       email: form.email.trim() || 'preview@example.com',
       eventName: selectedEvent?.name || 'Kite Flying',
       status: 'preview',
-      sheetsSyncStatus: 'not_synced',
       createdAtISO: new Date().toISOString(),
     });
   };

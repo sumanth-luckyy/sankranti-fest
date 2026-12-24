@@ -46,8 +46,7 @@ export function filterRegistrationsByDateRange(rows, fromDate, toDate) {
 }
 
 /**
- * Exports registration records to a properly formatted XLSX spreadsheet matching
- * the Google Sheets A–J column schema plus reporting metadata.
+ * Exports registration records to a properly formatted XLSX spreadsheet.
  */
 export function exportRegistrationsToExcel(rows, filenamePrefix = 'sankranti-registrations') {
   const data = rows.map((r) => ({
@@ -62,7 +61,6 @@ export function exportRegistrationsToExcel(rows, filenamePrefix = 'sankranti-reg
     'Registration Date': formatTimestamp(r.createdAt || r.createdAtISO),
     'Registration Status': String(r.status || 'confirmed').replace('_', ' ').toUpperCase(),
     'Pass Generated': r.passGenerated ? 'YES' : 'NO',
-    'Sheets Sync Status': String(r.sheetsSyncStatus || 'pending').toUpperCase(),
     'Checked In At': formatTimestamp(r.checkedInAt),
   }));
 
@@ -79,13 +77,12 @@ export function exportRegistrationsToExcel(rows, filenamePrefix = 'sankranti-reg
     { wch: 22 },
     { wch: 18 },
     { wch: 15 },
-    { wch: 18 },
     { wch: 22 },
   ];
 
   // Auto-filter enabled on header row
   if (data.length > 0) {
-    worksheet['!autofilter'] = { ref: `A1:M${data.length + 1}` };
+    worksheet['!autofilter'] = { ref: `A1:L${data.length + 1}` };
   }
 
   const workbook = XLSX.utils.book_new();

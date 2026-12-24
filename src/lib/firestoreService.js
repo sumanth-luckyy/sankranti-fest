@@ -246,13 +246,6 @@ export async function registerParticipant(formData, selectedEvent) {
         eventId,
       });
       if (res?.data?.registrationId) {
-        // If Firebase Cloud Functions aren't wired to Sheets yet, also trigger Vercel API idempotently
-        if (res.data.sheetsSyncStatus !== 'synced') {
-          const syncRes = await triggerAutomaticSheetsSync(res.data);
-          if (syncRes.confirmed) {
-            return { ...res.data, sheetsSyncStatus: 'synced', sheetsSyncError: null };
-          }
-        }
         return res.data;
       }
     } catch (fnErr) {
@@ -305,6 +298,7 @@ export async function registerParticipant(formData, selectedEvent) {
         status: 'confirmed',
         passGenerated: false,
         passGeneratedAt: null,
+        // Kept as inert defaults for backward compatibility with currently deployed firestore.rules
         sheetsSyncStatus: 'pending',
         sheetsSyncAttempts: 0,
         sheetsSyncError: null,
@@ -330,14 +324,7 @@ export async function registerParticipant(formData, selectedEvent) {
       };
     });
 
-    // Trigger secure backend Google Sheets sync AFTER Firestore save succeeds.
-    // Never blocks or loses the registration if Sheets is temporarily unavailable.
-    const syncRes = await triggerAutomaticSheetsSync(createdRecord);
-    return {
-      ...createdRecord,
-      sheetsSyncStatus: syncRes.confirmed ? 'synced' : syncRes.status,
-      sheetsSyncError: syncRes.error || null,
-    };
+    return createdRecord;
   } catch (err) {
     if (err?.code === 'permission-denied') {
       const permErr = new Error(
@@ -347,76 +334,6 @@ export async function registerParticipant(formData, selectedEvent) {
       throw permErr;
     }
     throw err;
-  }
-}
-
-function serializeRegistrationForApi(record) {
-  const createdAt = record?.createdAt;
-  const createdAtISO =
-    record?.createdAtISO ||
-    (createdAt && typeof createdAt.toDate === 'function'
-      ? createdAt.toDate().toISOString()
-      : createdAt?.seconds
-      ? new Date(createdAt.seconds * 1000).toISOString()
-      : typeof createdAt === 'string'
-      ? createdAt
-      : '');
-
-  return {
-    registrationId: record?.registrationId || record?.id || '',
-    fullName: record?.fullName || '',
-    rollNumber: record?.rollNumber || '',
-    department: record?.department || '',
-    academicYear: record?.academicYear || '',
-    phone: record?.phone || '',
-    email: record?.email || '',
-    eventName: record?.eventName || 'Kite Flying',
-    createdAtISO,
-    status: record?.status || 'confirmed',
-    sheetsSyncAttempts: Number(record?.sheetsSyncAttempts) || 0,
-  };
-}
-
-/**
- * Triggers automatic post-registration Google Sheets sync via the secure Vercel API.
- * Returns { confirmed: true, status: 'synced' } ONLY when Google Sheets confirms the write.
- */
-async function triggerAutomaticSheetsSync(record) {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-    try {
-      const res = await fetch('/api/sheets-sync', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registration: serializeRegistrationForApi(record) }),
-      });
-      const contentType = String(res.headers.get('content-type') || '');
-      if (!contentType.includes('application/json')) {
-        return { confirmed: false, status: 'pending', error: null };
-      }
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.ok === true && data.confirmed === true) {
-        return { confirmed: true, status: 'synced', action: data.action, error: null };
-      }
-      if (res.status === 503 && data.configured === false) {
-        return { confirmed: false, status: 'pending', error: data.error || 'Sheets sync not configured.' };
-      }
-      return {
-        confirmed: false,
-        status: 'failed',
-        error: data.error || `Sheets sync failed (HTTP ${res.status}).`,
-      };
-    } finally {
-      clearTimeout(timeout);
-    }
-  } catch (err) {
-    return {
-      confirmed: false,
-      status: 'pending',
-      error: err?.name === 'AbortError' ? 'Sync request timed out.' : null,
-    };
   }
 }
 
@@ -468,173 +385,6 @@ export async function verifyPublicPass(registrationId) {
     return res.data || { found: false };
   } catch {
     return { found: false };
-  }
-}
-
-/**
- * Checks live Google Sheets connection status from the secure Vercel backend (admin-only).
- */
-export async function checkGoogleSheetsStatus() {
-  if (!auth?.currentUser) {
-    return {
-      configured: false,
-      connected: false,
-      mode: 'none',
-      error: 'Admin session required to check Google Sheets status.',
-    };
-  }
-  const idToken = await auth.currentUser.getIdToken();
-  const res = await fetch('/api/sheets-status', {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  const contentType = String(res.headers.get('content-type') || '');
-  if (!contentType.includes('application/json')) {
-    return {
-      configured: false,
-      connected: false,
-      mode: 'none',
-      error: 'Backend endpoint /api/sheets-status is unavailable in this environment (expected on Vercel deployment).',
-    };
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      configured: Boolean(data.configured),
-      connected: false,
-      mode: data.mode || 'none',
-      error: data.error || `Status check failed (HTTP ${res.status}).`,
-    };
-  }
-  return data;
-}
-
-/**
- * Admin-only Google Sheets sync / retry.
- * Primary: secure Vercel backend (/api/sheets-sync) supporting both Service Account API v4
- * and Google Apps Script Web App modes.
- * Never reports success unless Google Sheets confirms the write!
- */
-export async function retryGoogleSheetsSync(recordsOrIds = []) {
-  if (!isFirebaseConfigured || !app || !db) {
-    throw new Error('Firebase is not configured.');
-  }
-  if (!auth?.currentUser) {
-    throw new Error('Please sign in as an admin to sync Google Sheets.');
-  }
-
-  const list = Array.isArray(recordsOrIds) ? recordsOrIds : [];
-  if (list.length === 0) {
-    return { processed: 0, synced: 0, failed: 0, results: [] };
-  }
-
-  // Normalize into registration payloads (accepts either full objects or IDs)
-  const recordMap = new Map();
-  const serialized = [];
-  for (const item of list) {
-    if (item && typeof item === 'object') {
-      const s = serializeRegistrationForApi(item);
-      if (s.registrationId) {
-        recordMap.set(s.registrationId, item);
-        serialized.push(s);
-      }
-    } else if (typeof item === 'string' && item.trim()) {
-      const id = item.trim().toUpperCase();
-      try {
-        const snap = await getDoc(doc(db, COLLECTIONS.REGISTRATIONS, id));
-        if (snap.exists()) {
-          const raw = { id: snap.id, ...snap.data() };
-          recordMap.set(id, raw);
-          serialized.push(serializeRegistrationForApi(raw));
-        }
-      } catch {
-        // Ignore unreadable doc here
-      }
-    }
-  }
-
-  const idToken = await auth.currentUser.getIdToken();
-  const chunks = [];
-  for (let i = 0; i < serialized.length; i += 50) {
-    chunks.push(serialized.slice(i, i + 50));
-  }
-
-  let processed = 0;
-  let synced = 0;
-  let failed = 0;
-  const allResults = [];
-
-  try {
-    for (const chunk of chunks) {
-      const res = await fetch('/api/sheets-sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ registrations: chunk }),
-      });
-
-      const contentType = String(res.headers.get('content-type') || '');
-      if (!contentType.includes('application/json')) {
-        throw new Error('VERCEL_API_UNAVAILABLE');
-      }
-
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 503 && data.configured === false) {
-        const err = new Error(data.error || 'Google Sheets backend is not configured on Vercel.');
-        err.code = 'sheets-not-configured';
-        err.missingEnvVars = data.missingEnvVars;
-        throw err;
-      }
-      if (!res.ok) {
-        throw new Error(data.error || `Sheets sync API failed (HTTP ${res.status}).`);
-      }
-
-      const results = Array.isArray(data.results) ? data.results : [];
-      for (const r of results) {
-        allResults.push(r);
-        processed += 1;
-        const confirmed = r.status === 'synced' && r.confirmed === true;
-        if (confirmed) synced += 1;
-        else failed += 1;
-
-        // If server did not update Firestore directly (no Firebase Admin SA), update as signed-in Admin
-        if (!r.serverUpdated && r.registrationId) {
-          const orig = recordMap.get(r.registrationId);
-          const attempts = (Number(orig?.sheetsSyncAttempts) || 0) + 1;
-          try {
-            await updateDoc(doc(db, COLLECTIONS.REGISTRATIONS, r.registrationId), {
-              sheetsSyncStatus: confirmed ? 'synced' : 'failed',
-              sheetsSyncAttempts: attempts,
-              sheetsSyncError: confirmed ? null : String(r.error || 'Write not confirmed by Google Sheets.').slice(0, 300),
-              ...(confirmed ? { sheetsSyncedAt: serverTimestamp() } : {}),
-            });
-          } catch (fsErr) {
-            console.warn('Could not persist sheetsSyncStatus to Firestore:', fsErr);
-          }
-        }
-      }
-    }
-
-    return {
-      processed,
-      synced,
-      failed,
-      results: allResults,
-    };
-  } catch (apiErr) {
-    if (apiErr?.code === 'sheets-not-configured') {
-      throw apiErr;
-    }
-    // Optional fallback to Firebase Cloud Function ONLY if Vercel endpoint itself is unavailable (e.g., local Vite dev)
-    if (apiErr?.message === 'VERCEL_API_UNAVAILABLE') {
-      const ids = Array.from(recordMap.keys());
-      const fn = httpsCallable(getCloudFunctions(), 'retrySheetsSync');
-      const res = await fn({ registrationIds: ids });
-      return res.data;
-    }
-    throw apiErr;
   }
 }
 
@@ -741,18 +491,184 @@ export async function updateRegistrationStatus(registrationId, newStatus) {
   );
 
   await batch.commit();
+}
 
-  // Best-effort real-time sync of updated verification status to Google Sheets
-  if (auth?.currentUser) {
-    try {
-      const snap = await getDoc(regRef);
-      if (snap.exists()) {
-        await retryGoogleSheetsSync([{ id: snap.id, ...snap.data() }]);
+const MAX_OPS_PER_BATCH = 450; // Safely below Firestore's 500-write batch limit
+
+/**
+ * Resolves the exact Firestore document references to remove for one registration:
+ * - registrations/{docId}
+ * - publicPasses/{registrationId} (guarantees QR verification returns NOT FOUND)
+ * - owned registrationLocks/* (prevents orphaned duplicate locks without touching other records)
+ */
+async function collectDeleteRefsForRecord(record) {
+  const docId = String(record?.id || record?.registrationId || '').trim();
+  const regId = String(record?.registrationId || docId).trim().toUpperCase();
+  if (!docId) return { docId: '', regId: '', refs: [] };
+
+  const refs = [
+    doc(db, COLLECTIONS.REGISTRATIONS, docId),
+    doc(db, COLLECTIONS.PUBLIC_PASSES, regId),
+  ];
+  if (docId !== regId) {
+    refs.push(doc(db, COLLECTIONS.PUBLIC_PASSES, docId));
+  }
+
+  const eventId = String(record?.eventId || 'kite-flying').trim();
+  const lockCandidates = [];
+  if (record?.rollNumber) {
+    lockCandidates.push(
+      doc(db, 'registrationLocks', `roll_${buildCompositeKey(String(record.rollNumber).toUpperCase(), eventId)}`)
+    );
+  }
+  if (record?.email) {
+    lockCandidates.push(
+      doc(db, 'registrationLocks', `email_${buildCompositeKey(String(record.email).toLowerCase(), eventId)}`)
+    );
+  }
+
+  if (lockCandidates.length > 0) {
+    const snaps = await Promise.all(
+      lockCandidates.map((ref) => getDoc(ref).catch(() => null))
+    );
+    snaps.forEach((snap, idx) => {
+      // Only remove lock documents that actually exist and belong to this registration
+      if (snap?.exists() && snap.data()?.registrationId === regId) {
+        refs.push(lockCandidates[idx]);
       }
-    } catch {
-      // Non-fatal: status is saved in Firestore and can be retried from Sheets Sync tab
+    });
+  }
+
+  return { docId, regId, refs };
+}
+
+/**
+ * Ensures the caller has an active authenticated Admin session with registration access
+ * before issuing Firestore deletes (Firestore security rules enforce this strictly server-side too).
+ */
+async function assertClientAdminForDelete() {
+  if (!isFirebaseConfigured || !db) {
+    throw new Error('Firebase is not configured.');
+  }
+  const currentUser = auth?.currentUser;
+  if (!currentUser) {
+    const err = new Error('Authentication required. Please sign in as an admin.');
+    err.code = 'unauthenticated';
+    throw err;
+  }
+  const profile = await getAdminProfile(currentUser.uid);
+  if (!profile) {
+    const err = new Error('Permission denied. Only active Admins can delete registrations.');
+    err.code = 'permission-denied';
+    throw err;
+  }
+  const isSuper = profile.role === 'super_admin';
+  const hasPerm = !profile.permissions || profile.permissions.registrations === true;
+  if (!isSuper && !hasPerm) {
+    const err = new Error('Permission denied. Your account does not have registration management permission.');
+    err.code = 'permission-denied';
+    throw err;
+  }
+}
+
+/**
+ * Permanently deletes a single registration and its verification mirror / owned duplicate locks
+ * inside one atomic Firestore writeBatch.
+ */
+export async function deleteRegistrationRecord(record) {
+  await assertClientAdminForDelete();
+  const { docId, regId, refs } = await collectDeleteRefsForRecord(record);
+  if (!docId || refs.length === 0) {
+    throw new Error('Invalid registration record selected for deletion.');
+  }
+
+  try {
+    const batch = writeBatch(db);
+    refs.forEach((ref) => batch.delete(ref));
+    await batch.commit();
+    return { deletedId: docId, registrationId: regId };
+  } catch (err) {
+    if (err?.code === 'permission-denied') {
+      const permErr = new Error('Permission denied by Firestore security rules. Only authorized Admins can delete registrations.');
+      permErr.code = 'permission-denied';
+      throw permErr;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Safely deletes multiple registration records using chunked atomic Firestore batches
+ * (<= 450 ops per batch, well within Firestore's 500-op hard limit).
+ * Never splits a single registration's doc/pass/locks across batches.
+ */
+export async function deleteRegistrationRecords(records = []) {
+  await assertClientAdminForDelete();
+
+  // Deduplicate by document ID
+  const uniqueMap = new Map();
+  for (const r of records) {
+    const id = String(r?.id || r?.registrationId || '').trim();
+    if (id && !uniqueMap.has(id)) {
+      uniqueMap.set(id, r);
     }
   }
+  const uniqueRecords = Array.from(uniqueMap.values());
+  if (uniqueRecords.length === 0) {
+    return { deletedIds: [], failedIds: [], deletedCount: 0, failedCount: 0, error: '' };
+  }
+
+  // Resolve references per record so each record stays atomic inside one batch
+  const entries = await Promise.all(uniqueRecords.map((r) => collectDeleteRefsForRecord(r)));
+
+  const batches = [];
+  let currentEntries = [];
+  let currentOpCount = 0;
+
+  for (const entry of entries) {
+    if (!entry.docId || entry.refs.length === 0) continue;
+    if (currentOpCount + entry.refs.length > MAX_OPS_PER_BATCH && currentEntries.length > 0) {
+      batches.push(currentEntries);
+      currentEntries = [];
+      currentOpCount = 0;
+    }
+    currentEntries.push(entry);
+    currentOpCount += entry.refs.length;
+  }
+  if (currentEntries.length > 0) {
+    batches.push(currentEntries);
+  }
+
+  const deletedIds = [];
+  const failedIds = [];
+  let firstError = '';
+
+  for (const group of batches) {
+    try {
+      const batch = writeBatch(db);
+      for (const entry of group) {
+        entry.refs.forEach((ref) => batch.delete(ref));
+      }
+      await batch.commit();
+      group.forEach((entry) => deletedIds.push(entry.docId));
+    } catch (err) {
+      group.forEach((entry) => failedIds.push(entry.docId));
+      if (!firstError) {
+        firstError =
+          err?.code === 'permission-denied'
+            ? 'Permission denied by Firestore security rules. Only authorized Admins can delete registrations.'
+            : err?.message || 'Failed to delete one or more registration batches.';
+      }
+    }
+  }
+
+  return {
+    deletedIds,
+    failedIds,
+    deletedCount: deletedIds.length,
+    failedCount: failedIds.length,
+    error: firstError,
+  };
 }
 
 export async function verifyRegistrationById(rawInput) {
