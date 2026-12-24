@@ -155,6 +155,7 @@ export const DEPARTMENTS = [
   'Civil',
   'MBA',
   'BBA',
+  'Staff',
   'Other',
 ];
 
