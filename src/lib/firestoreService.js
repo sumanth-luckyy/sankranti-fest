@@ -227,10 +227,41 @@ export async function registerParticipant(formData, selectedEvent) {
   const normalizedRoll = formData.rollNumber.trim().toUpperCase();
   const normalizedEmail = formData.email.trim().toLowerCase();
   const cleanName = formData.fullName.trim();
-  const cleanPhone = formData.phone.trim();
-  const eventId = selectedEvent?.id || 'kite-flying';
+  // Strip spaces, dashes, and parentheses so valid Indian phone numbers always match Firestore rules regex
+  const cleanPhone = String(formData.phone || '').replace(/[^\d+]/g, '');
+  const eventId = 'kite-flying';
   const eventName = selectedEvent?.name || 'Kite Flying';
 
+  // 1. Preferred path: trusted server-side Cloud Function (Admin SDK validation & atomic write)
+  if (app) {
+    try {
+      const registerFn = httpsCallable(getCloudFunctions(), 'registerParticipantPublic');
+      const res = await registerFn({
+        fullName: cleanName,
+        rollNumber: normalizedRoll,
+        department: formData.department,
+        academicYear: formData.academicYear,
+        phone: cleanPhone,
+        email: normalizedEmail,
+        eventId,
+      });
+      if (res?.data?.registrationId) {
+        return res.data;
+      }
+    } catch (fnErr) {
+      const code = String(fnErr?.code || '');
+      // Real validation or duplicate rejection from backend — surface immediately!
+      if (code === 'functions/already-exists' || code === 'functions/invalid-argument') {
+        const err = new Error(fnErr.message || 'Registration rejected by server.');
+        err.code = code;
+        throw err;
+      }
+      // If Cloud Functions are not deployed yet (Spark plan / not-found / unavailable / CORS),
+      // fall through cleanly to the strictly-validated Firestore transaction below.
+    }
+  }
+
+  // 2. Fallback path: strictly-validated atomic Firestore transaction
   const rollKeyRef = doc(db, 'registrationLocks', `roll_${buildCompositeKey(normalizedRoll, eventId)}`);
   const emailKeyRef = doc(db, 'registrationLocks', `email_${buildCompositeKey(normalizedEmail, eventId)}`);
 
@@ -238,60 +269,71 @@ export async function registerParticipant(formData, selectedEvent) {
   const regRef = doc(db, COLLECTIONS.REGISTRATIONS, registrationId);
   const publicPassRef = doc(db, COLLECTIONS.PUBLIC_PASSES, registrationId);
 
-  const createdRecord = await runTransaction(db, async (tx) => {
-    const rollSnap = await tx.get(rollKeyRef);
-    if (rollSnap.exists()) {
-      const dupErr = new Error(`Roll number ${normalizedRoll} is already registered for "${eventName}".`);
-      dupErr.code = 'duplicate-registration';
-      throw dupErr;
-    }
+  try {
+    const createdRecord = await runTransaction(db, async (tx) => {
+      const rollSnap = await tx.get(rollKeyRef);
+      if (rollSnap.exists()) {
+        const dupErr = new Error(`Roll number ${normalizedRoll} is already registered for "${eventName}".`);
+        dupErr.code = 'duplicate-registration';
+        throw dupErr;
+      }
 
-    const emailSnap = await tx.get(emailKeyRef);
-    if (emailSnap.exists()) {
-      const dupErr = new Error(`Email ${normalizedEmail} is already registered for "${eventName}".`);
-      dupErr.code = 'duplicate-registration';
-      throw dupErr;
-    }
+      const emailSnap = await tx.get(emailKeyRef);
+      if (emailSnap.exists()) {
+        const dupErr = new Error(`Email ${normalizedEmail} is already registered for "${eventName}".`);
+        dupErr.code = 'duplicate-registration';
+        throw dupErr;
+      }
 
-    const payload = {
-      registrationId,
-      fullName: cleanName,
-      rollNumber: normalizedRoll,
-      department: formData.department,
-      academicYear: formData.academicYear,
-      phone: cleanPhone,
-      email: normalizedEmail,
-      eventId,
-      eventName,
-      status: 'confirmed',
-      passGenerated: false,
-      passGeneratedAt: null,
-      sheetsSyncStatus: 'pending',
-      sheetsSyncAttempts: 0,
-      sheetsSyncError: null,
-      sheetsSyncedAt: null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      checkedInAt: null,
-    };
+      const payload = {
+        registrationId,
+        fullName: cleanName,
+        rollNumber: normalizedRoll,
+        department: formData.department,
+        academicYear: formData.academicYear,
+        phone: cleanPhone,
+        email: normalizedEmail,
+        eventId,
+        eventName,
+        status: 'confirmed',
+        passGenerated: false,
+        passGeneratedAt: null,
+        sheetsSyncStatus: 'pending',
+        sheetsSyncAttempts: 0,
+        sheetsSyncError: null,
+        sheetsSyncedAt: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        checkedInAt: null,
+      };
 
-    tx.set(regRef, payload);
-    tx.set(publicPassRef, {
-      registrationId,
-      eventName,
-      status: 'confirmed',
-      updatedAt: serverTimestamp(),
+      tx.set(regRef, payload);
+      tx.set(publicPassRef, {
+        registrationId,
+        eventName,
+        status: 'confirmed',
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(rollKeyRef, { registrationId, eventId, createdAt: serverTimestamp() });
+      tx.set(emailKeyRef, { registrationId, eventId, createdAt: serverTimestamp() });
+
+      return {
+        ...payload,
+        createdAtISO: new Date().toISOString(),
+      };
     });
-    tx.set(rollKeyRef, { registrationId, eventId, createdAt: serverTimestamp() });
-    tx.set(emailKeyRef, { registrationId, eventId, createdAt: serverTimestamp() });
 
-    return {
-      ...payload,
-      createdAtISO: new Date().toISOString(),
-    };
-  });
-
-  return createdRecord;
+    return createdRecord;
+  } catch (err) {
+    if (err?.code === 'permission-denied') {
+      const permErr = new Error(
+        'Firestore security rules denied this registration. Please publish the latest firestore.rules in Firebase Console → Firestore Database → Rules (or deploy Cloud Functions).'
+      );
+      permErr.code = 'permission-denied';
+      throw permErr;
+    }
+    throw err;
+  }
 }
 
 export async function markPassGenerated(registrationId) {

@@ -108,6 +108,107 @@ async function syncSingleDocument(registrationId, data) {
   }
 }
 
+// 0. Trusted server-side public registration (Admin SDK transaction — no client rules needed!)
+// Validates all fields, prevents duplicates by Roll Number or Email, generates secure ID,
+// writes private registrations/{id} + non-PII publicPasses/{id} + duplicate locks atomically.
+exports.registerParticipantPublic = onCall(async (request) => {
+  const input = request.data || {};
+  const fullName = String(input.fullName || '').trim();
+  const rollNumber = String(input.rollNumber || '').trim().toUpperCase();
+  const department = String(input.department || '').trim();
+  const academicYear = String(input.academicYear || '').trim();
+  const phone = String(input.phone || '').replace(/[^\d+]/g, '');
+  const email = String(input.email || '').trim().toLowerCase();
+  const eventId = 'kite-flying';
+  const eventName = 'Kite Flying';
+
+  if (fullName.length < 2 || fullName.length > 100) {
+    throw new HttpsError('invalid-argument', 'Please enter a valid full name.');
+  }
+  if (!/^[A-Z0-9\-/]{3,30}$/.test(rollNumber)) {
+    throw new HttpsError('invalid-argument', 'Please enter a valid roll number.');
+  }
+  if (department.length < 2 || department.length > 50) {
+    throw new HttpsError('invalid-argument', 'Please select your department.');
+  }
+  if (academicYear.length < 2 || academicYear.length > 30) {
+    throw new HttpsError('invalid-argument', 'Please select your academic year.');
+  }
+  if (!/^[+]?[0-9]{10,13}$/.test(phone)) {
+    throw new HttpsError('invalid-argument', 'Please enter a valid 10-digit mobile number.');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
+    throw new HttpsError('invalid-argument', 'Please enter a valid email address.');
+  }
+
+  const cleanRollKey = rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '_');
+  const cleanEmailKey = email.replace(/[^a-z0-9]/g, '_');
+  const rollKeyRef = db.collection('registrationLocks').doc(`roll_${eventId}__${cleanRollKey}`);
+  const emailKeyRef = db.collection('registrationLocks').doc(`email_${eventId}__${cleanEmailKey}`);
+
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i++) code += alphabet[bytes[i] % alphabet.length];
+  const registrationId = `SKT27-${code}`;
+
+  const regRef = db.collection('registrations').doc(registrationId);
+  const publicPassRef = db.collection('publicPasses').doc(registrationId);
+
+  const created = await db.runTransaction(async (tx) => {
+    const rollSnap = await tx.get(rollKeyRef);
+    if (rollSnap.exists) {
+      throw new HttpsError('already-exists', `Roll number ${rollNumber} is already registered for "${eventName}".`);
+    }
+    const emailSnap = await tx.get(emailKeyRef);
+    if (emailSnap.exists) {
+      throw new HttpsError('already-exists', `Email ${email} is already registered for "${eventName}".`);
+    }
+
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const record = {
+      registrationId,
+      fullName,
+      rollNumber,
+      department,
+      academicYear,
+      phone,
+      email,
+      eventId,
+      eventName,
+      status: 'confirmed',
+      passGenerated: false,
+      passGeneratedAt: null,
+      sheetsSyncStatus: 'pending',
+      sheetsSyncAttempts: 0,
+      sheetsSyncError: null,
+      sheetsSyncedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      checkedInAt: null,
+    };
+
+    tx.set(regRef, record);
+    tx.set(publicPassRef, {
+      registrationId,
+      eventName,
+      status: 'confirmed',
+      updatedAt: now,
+    });
+    tx.set(rollKeyRef, { registrationId, eventId, createdAt: now });
+    tx.set(emailKeyRef, { registrationId, eventId, createdAt: now });
+
+    return {
+      ...record,
+      createdAt: null,
+      updatedAt: null,
+      createdAtISO: new Date().toISOString(),
+    };
+  });
+
+  return created;
+});
+
 // 1. Public non-PII QR verification callable (NO login required, ZERO personal info returned)
 exports.verifyRegistrationPublic = onCall(async (request) => {
   const rawId = String(request.data?.registrationId || '').trim().toUpperCase();
