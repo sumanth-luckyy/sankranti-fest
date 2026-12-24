@@ -148,14 +148,13 @@ export const DEPARTMENTS = [
   'CSE (AI & ML)',
   'CSE (Cyber Security)',
   'CSE (Data Science)',
-  'IT',
+  'IoT',
   'ECE',
   'EEE',
   'Mechanical',
   'Civil',
-  'Chemical',
   'MBA',
-  'MCA',
+  'BBA',
   'Other',
 ];
 
