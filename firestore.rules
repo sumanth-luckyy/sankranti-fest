@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function adminDoc() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && adminDoc().active == true;
+    }
+
+    // First owner admin doc (without explicit role field) is treated safely as super_admin
+    function isSuperAdmin() {
+      return isAdmin()
+        && (!('role' in adminDoc()) || adminDoc().role == 'super_admin');
+    }
+
+    function validRegistrationCreate() {
+      let data = request.resource.data;
+      return data.keys().hasAll([
+          'registrationId', 'fullName', 'rollNumber', 'department',
+          'academicYear', 'phone', 'email', 'eventId', 'eventName', 'status'
+        ])
+        && data.registrationId is string
+        && data.registrationId.matches('^SKT27-[A-Z0-9]{6}$')
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100
+        && data.rollNumber is string && data.rollNumber.size() >= 3 && data.rollNumber.size() <= 30
+        && data.email is string && data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && data.phone is string && data.phone.matches('^[0-9+\\-\\s]{10,15}$')
+        && data.eventId is string && data.eventId.size() >= 2
+        && data.status == 'confirmed';
+    }
+
+    // Public read of events & settings; admin-only writes
+    match /events/{eventId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Admin roster: users may read own doc; Super Admins may list roster.
+    // ALL writes are strictly blocked from client SDK — managed via Cloud Functions / Admin SDK only!
+    match /admins/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // Registrations: private full participant data. Public can create validated doc only.
+    // Narrow update exception permits setting passGenerated=true without altering personal data or status.
+    match /registrations/{registrationId} {
+      allow create: if validRegistrationCreate()
+        && request.resource.data.registrationId == registrationId;
+      allow read, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['passGenerated', 'passGeneratedAt'])
+          && request.resource.data.passGenerated == true
+        );
+    }
+
+    // Non-PII public verification mirror used by /verify/:id (NO name, phone, email, or roll!)
+    match /publicPasses/{registrationId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if !exists(/databases/$(database)/documents/publicPasses/$(registrationId))
+        && request.resource.data.keys().hasOnly(['registrationId', 'eventName', 'status', 'updatedAt'])
+        && request.resource.data.registrationId == registrationId
+        && request.resource.data.status == 'confirmed';
+      allow update, delete: if isAdmin();
+    }
+
+    // Atomic duplicate-prevention lock docs: zero personal data readable by the public
+    match /registrationLocks/{lockId} {
+      allow get: if true;
+      allow create: if !exists(/databases/$(database)/documents/registrationLocks/$(lockId))
+        && request.resource.data.keys().hasAll(['registrationId', 'eventId', 'createdAt']);
+      allow list, update, delete: if isAdmin();
+    }
+  }
+}
