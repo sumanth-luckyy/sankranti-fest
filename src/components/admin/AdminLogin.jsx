@@ -25,6 +25,16 @@ export default function AdminLogin({ onSignedIn }) {
       const code = err?.code || '';
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         setError('Invalid admin email or password.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(
+          `This domain (${window.location.hostname}) is not authorized in Firebase Authentication → Settings → Authorized domains.`
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setError('Email/Password sign-in is disabled in Firebase Console → Authentication → Sign-in method.');
+      } else if (code === 'auth/invalid-api-key') {
+        setError('Invalid Firebase API key. Verify VITE_FIREBASE_API_KEY in Vercel Environment Variables and redeploy.');
+      } else if (code === 'auth/network-request-failed') {
+        setError('Network error reaching Firebase Authentication. Check your internet connection and try again.');
       } else if (code === 'auth/too-many-requests') {
         setError('Too many failed attempts. Please wait a few minutes and try again.');
       } else {
@@ -69,7 +79,7 @@ export default function AdminLogin({ onSignedIn }) {
               <div>
                 <p className="font-bold">Firebase environment variables missing</p>
                 <p className="mt-1 text-amber-900">
-                  Configure <code className="bg-amber-100 px-1 rounded">.env.local</code> with:
+                  Add these keys in <code className="bg-amber-100 px-1 rounded">.env.local</code> (local) or <strong>Vercel → Project Settings → Environment Variables</strong> (then redeploy):
                 </p>
                 <ul className="mt-1 font-mono text-[10px] space-y-0.5">
                   {missingFirebaseVars.map((v) => (

@@ -136,7 +136,7 @@ export default function RegistrationSection({ events, settings, preselectedEvent
                 <div className="text-xs sm:text-sm leading-relaxed">
                   <p className="font-bold">Firebase backend configuration required</p>
                   <p className="mt-1 text-amber-900/90">
-                    To prevent fake registrations, live submission is disabled until Firebase Firestore is configured. Create a <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[12px]">.env.local</code> file with:
+                    To prevent fake registrations, live submission is disabled until Firebase Firestore is configured. Add these keys in <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[12px]">.env.local</code> (local) or <strong>Vercel → Project Settings → Environment Variables</strong> (then redeploy):
                   </p>
                   <ul className="mt-2 grid sm:grid-cols-2 gap-1 font-mono text-[11px] text-amber-900">
                     {missingFirebaseVars.map((v) => (
