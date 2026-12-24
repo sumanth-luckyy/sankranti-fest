@@ -21,11 +21,20 @@ const HEADERS = [
   'Department',
   'Academic Year',
   'Phone Number',
-  'Email',
-  'Selected Event',
+  'Email Address',
+  'Event',
   'Registration Date',
-  'Registration Status',
+  'Verification Status',
 ];
+
+function sanitizeCell_(value) {
+  const str = String(value == null ? '' : value);
+  // Prevent Google Sheets from treating phone numbers (+91...) or untrusted input as formulas
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return "'" + str;
+  }
+  return str;
+}
 
 function getOrCreateSheet_() {
   const props = PropertiesService.getScriptProperties();
@@ -46,8 +55,10 @@ function getOrCreateSheet_() {
       .setHorizontalAlignment('center');
     sheet.setFrozenRows(1);
     sheet.setColumnWidths(1, 10, 175);
+    // Format Phone Number column (F) as plain text so leading + or 0 is preserved
+    sheet.getRange('F:F').setNumberFormat('@');
   }
-  return sheet;
+  return { sheet, ss, sheetName };
 }
 
 function jsonResponse_(payload) {
@@ -78,18 +89,18 @@ function doPost(e) {
       return jsonResponse_({ ok: false, error: 'Missing registrationId.' });
     }
 
-    const sheet = getOrCreateSheet_();
+    const { sheet, ss, sheetName } = getOrCreateSheet_();
     const rowValues = [
-      regId,                                              // A: Registration ID
-      String(reg.fullName || ''),                         // B: Full Name
-      String(reg.rollNumber || ''),                       // C: Roll Number
-      String(reg.department || ''),                       // D: Department
-      String(reg.academicYear || ''),                     // E: Academic Year
-      String(reg.phone || ''),                            // F: Phone Number
-      String(reg.email || ''),                            // G: Email
-      String(reg.eventName || ''),                        // H: Selected Event
-      String(reg.registrationDate || ''),                 // I: Registration Date
-      String(reg.status || 'confirmed').toUpperCase(),    // J: Registration Status
+      regId,                                                                        // A: Registration ID
+      sanitizeCell_(reg.fullName || ''),                                            // B: Full Name
+      sanitizeCell_(reg.rollNumber || ''),                                          // C: Roll Number
+      sanitizeCell_(reg.department || ''),                                          // D: Department
+      sanitizeCell_(reg.academicYear || ''),                                        // E: Academic Year
+      sanitizeCell_(reg.phone || ''),                                               // F: Phone Number
+      sanitizeCell_(reg.email || ''),                                               // G: Email Address
+      sanitizeCell_(reg.eventName || ''),                                           // H: Event
+      sanitizeCell_(reg.registrationDate || ''),                                    // I: Registration Date
+      sanitizeCell_(String(reg.status || 'confirmed').replace(/_/g, ' ').toUpperCase()), // J: Verification Status
     ];
 
     // Idempotent upsert: search Column A for an existing Registration ID
@@ -108,12 +119,26 @@ function doPost(e) {
     if (existingRowIndex !== -1) {
       // Update existing row in-place — NEVER append a duplicate!
       sheet.getRange(existingRowIndex, 1, 1, rowValues.length).setValues([rowValues]);
-      return jsonResponse_({ ok: true, action: 'updated', registrationId: regId, row: existingRowIndex });
+      return jsonResponse_({
+        ok: true,
+        action: 'updated',
+        registrationId: regId,
+        row: existingRowIndex,
+        sheetName: sheetName,
+        spreadsheetTitle: ss.getName(),
+      });
     }
 
     sheet.appendRow(rowValues);
     const insertedRow = sheet.getLastRow();
-    return jsonResponse_({ ok: true, action: 'inserted', registrationId: regId, row: insertedRow });
+    return jsonResponse_({
+      ok: true,
+      action: 'inserted',
+      registrationId: regId,
+      row: insertedRow,
+      sheetName: sheetName,
+      spreadsheetTitle: ss.getName(),
+    });
   } catch (err) {
     return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
@@ -124,5 +149,19 @@ function doPost(e) {
 }
 
 function doGet() {
-  return jsonResponse_({ ok: true, service: 'Sankranti Fest Google Sheets Sync Endpoint' });
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const sheetName = props.getProperty('SHEET_NAME') || 'Registrations';
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const hasSecret = Boolean(props.getProperty('SYNC_SECRET'));
+    return jsonResponse_({
+      ok: hasSecret,
+      service: 'Sankranti Fest Google Sheets Sync Endpoint',
+      spreadsheetTitle: ss ? ss.getName() : '',
+      sheetName: sheetName,
+      error: hasSecret ? null : 'SYNC_SECRET script property is not configured.',
+    });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
 }

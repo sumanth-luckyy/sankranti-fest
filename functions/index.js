@@ -55,6 +55,7 @@ async function pushRecordToSheets(registrationId, data) {
   try {
     const response = await fetch(webhookUrl, {
       method: 'POST',
+      redirect: 'follow',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
@@ -69,14 +70,29 @@ async function pushRecordToSheets(registrationId, data) {
           email: data.email || '',
           eventName: data.eventName || '',
           registrationDate: formatDateIST(data.createdAt),
-          status: String(data.status || 'confirmed').toUpperCase(),
+          status: String(data.status || 'confirmed').replace(/_/g, ' ').toUpperCase(),
         },
       }),
     });
 
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok || !result.ok) {
+    const contentType = String(response.headers.get('content-type') || '');
+    const rawText = await response.text();
+    let result = {};
+    try {
+      result = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      if (contentType.includes('text/html') || rawText.trim().startsWith('<')) {
+        throw new Error(
+          'Apps Script returned HTML instead of JSON. Ensure Web App access is set to "Anyone" and URL ends with /exec.'
+        );
+      }
+      throw new Error(`Apps Script returned invalid response (HTTP ${response.status}).`);
+    }
+    if (!response.ok || result.ok !== true) {
       throw new Error(result.error || `Webhook responded with HTTP ${response.status}`);
+    }
+    if (result.action !== 'inserted' && result.action !== 'updated') {
+      throw new Error('Google Sheets webhook did not confirm row write.');
     }
     return result;
   } finally {

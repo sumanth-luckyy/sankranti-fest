@@ -15,7 +15,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { app, db, isFirebaseConfigured } from './firebase';
+import { app, auth, db, isFirebaseConfigured } from './firebase';
 import {
   DEFAULT_EVENTS,
   DEFAULT_FESTIVAL_SETTINGS,
@@ -246,6 +246,13 @@ export async function registerParticipant(formData, selectedEvent) {
         eventId,
       });
       if (res?.data?.registrationId) {
+        // If Firebase Cloud Functions aren't wired to Sheets yet, also trigger Vercel API idempotently
+        if (res.data.sheetsSyncStatus !== 'synced') {
+          const syncRes = await triggerAutomaticSheetsSync(res.data);
+          if (syncRes.confirmed) {
+            return { ...res.data, sheetsSyncStatus: 'synced', sheetsSyncError: null };
+          }
+        }
         return res.data;
       }
     } catch (fnErr) {
@@ -323,7 +330,14 @@ export async function registerParticipant(formData, selectedEvent) {
       };
     });
 
-    return createdRecord;
+    // Trigger secure backend Google Sheets sync AFTER Firestore save succeeds.
+    // Never blocks or loses the registration if Sheets is temporarily unavailable.
+    const syncRes = await triggerAutomaticSheetsSync(createdRecord);
+    return {
+      ...createdRecord,
+      sheetsSyncStatus: syncRes.confirmed ? 'synced' : syncRes.status,
+      sheetsSyncError: syncRes.error || null,
+    };
   } catch (err) {
     if (err?.code === 'permission-denied') {
       const permErr = new Error(
@@ -333,6 +347,76 @@ export async function registerParticipant(formData, selectedEvent) {
       throw permErr;
     }
     throw err;
+  }
+}
+
+function serializeRegistrationForApi(record) {
+  const createdAt = record?.createdAt;
+  const createdAtISO =
+    record?.createdAtISO ||
+    (createdAt && typeof createdAt.toDate === 'function'
+      ? createdAt.toDate().toISOString()
+      : createdAt?.seconds
+      ? new Date(createdAt.seconds * 1000).toISOString()
+      : typeof createdAt === 'string'
+      ? createdAt
+      : '');
+
+  return {
+    registrationId: record?.registrationId || record?.id || '',
+    fullName: record?.fullName || '',
+    rollNumber: record?.rollNumber || '',
+    department: record?.department || '',
+    academicYear: record?.academicYear || '',
+    phone: record?.phone || '',
+    email: record?.email || '',
+    eventName: record?.eventName || 'Kite Flying',
+    createdAtISO,
+    status: record?.status || 'confirmed',
+    sheetsSyncAttempts: Number(record?.sheetsSyncAttempts) || 0,
+  };
+}
+
+/**
+ * Triggers automatic post-registration Google Sheets sync via the secure Vercel API.
+ * Returns { confirmed: true, status: 'synced' } ONLY when Google Sheets confirms the write.
+ */
+async function triggerAutomaticSheetsSync(record) {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch('/api/sheets-sync', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ registration: serializeRegistrationForApi(record) }),
+      });
+      const contentType = String(res.headers.get('content-type') || '');
+      if (!contentType.includes('application/json')) {
+        return { confirmed: false, status: 'pending', error: null };
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok === true && data.confirmed === true) {
+        return { confirmed: true, status: 'synced', action: data.action, error: null };
+      }
+      if (res.status === 503 && data.configured === false) {
+        return { confirmed: false, status: 'pending', error: data.error || 'Sheets sync not configured.' };
+      }
+      return {
+        confirmed: false,
+        status: 'failed',
+        error: data.error || `Sheets sync failed (HTTP ${res.status}).`,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch (err) {
+    return {
+      confirmed: false,
+      status: 'pending',
+      error: err?.name === 'AbortError' ? 'Sync request timed out.' : null,
+    };
   }
 }
 
@@ -388,15 +472,170 @@ export async function verifyPublicPass(registrationId) {
 }
 
 /**
- * Invokes secure admin-only Cloud Function to retry Google Sheets sync.
+ * Checks live Google Sheets connection status from the secure Vercel backend (admin-only).
  */
-export async function retryGoogleSheetsSync(registrationIds = []) {
-  if (!isFirebaseConfigured || !app) {
+export async function checkGoogleSheetsStatus() {
+  if (!auth?.currentUser) {
+    return {
+      configured: false,
+      connected: false,
+      mode: 'none',
+      error: 'Admin session required to check Google Sheets status.',
+    };
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  const res = await fetch('/api/sheets-status', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  const contentType = String(res.headers.get('content-type') || '');
+  if (!contentType.includes('application/json')) {
+    return {
+      configured: false,
+      connected: false,
+      mode: 'none',
+      error: 'Backend endpoint /api/sheets-status is unavailable in this environment (expected on Vercel deployment).',
+    };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return {
+      configured: Boolean(data.configured),
+      connected: false,
+      mode: data.mode || 'none',
+      error: data.error || `Status check failed (HTTP ${res.status}).`,
+    };
+  }
+  return data;
+}
+
+/**
+ * Admin-only Google Sheets sync / retry.
+ * Primary: secure Vercel backend (/api/sheets-sync) supporting both Service Account API v4
+ * and Google Apps Script Web App modes.
+ * Never reports success unless Google Sheets confirms the write!
+ */
+export async function retryGoogleSheetsSync(recordsOrIds = []) {
+  if (!isFirebaseConfigured || !app || !db) {
     throw new Error('Firebase is not configured.');
   }
-  const fn = httpsCallable(getCloudFunctions(), 'retrySheetsSync');
-  const res = await fn({ registrationIds });
-  return res.data;
+  if (!auth?.currentUser) {
+    throw new Error('Please sign in as an admin to sync Google Sheets.');
+  }
+
+  const list = Array.isArray(recordsOrIds) ? recordsOrIds : [];
+  if (list.length === 0) {
+    return { processed: 0, synced: 0, failed: 0, results: [] };
+  }
+
+  // Normalize into registration payloads (accepts either full objects or IDs)
+  const recordMap = new Map();
+  const serialized = [];
+  for (const item of list) {
+    if (item && typeof item === 'object') {
+      const s = serializeRegistrationForApi(item);
+      if (s.registrationId) {
+        recordMap.set(s.registrationId, item);
+        serialized.push(s);
+      }
+    } else if (typeof item === 'string' && item.trim()) {
+      const id = item.trim().toUpperCase();
+      try {
+        const snap = await getDoc(doc(db, COLLECTIONS.REGISTRATIONS, id));
+        if (snap.exists()) {
+          const raw = { id: snap.id, ...snap.data() };
+          recordMap.set(id, raw);
+          serialized.push(serializeRegistrationForApi(raw));
+        }
+      } catch {
+        // Ignore unreadable doc here
+      }
+    }
+  }
+
+  const idToken = await auth.currentUser.getIdToken();
+  const chunks = [];
+  for (let i = 0; i < serialized.length; i += 50) {
+    chunks.push(serialized.slice(i, i + 50));
+  }
+
+  let processed = 0;
+  let synced = 0;
+  let failed = 0;
+  const allResults = [];
+
+  try {
+    for (const chunk of chunks) {
+      const res = await fetch('/api/sheets-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ registrations: chunk }),
+      });
+
+      const contentType = String(res.headers.get('content-type') || '');
+      if (!contentType.includes('application/json')) {
+        throw new Error('VERCEL_API_UNAVAILABLE');
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 503 && data.configured === false) {
+        const err = new Error(data.error || 'Google Sheets backend is not configured on Vercel.');
+        err.code = 'sheets-not-configured';
+        err.missingEnvVars = data.missingEnvVars;
+        throw err;
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `Sheets sync API failed (HTTP ${res.status}).`);
+      }
+
+      const results = Array.isArray(data.results) ? data.results : [];
+      for (const r of results) {
+        allResults.push(r);
+        processed += 1;
+        const confirmed = r.status === 'synced' && r.confirmed === true;
+        if (confirmed) synced += 1;
+        else failed += 1;
+
+        // If server did not update Firestore directly (no Firebase Admin SA), update as signed-in Admin
+        if (!r.serverUpdated && r.registrationId) {
+          const orig = recordMap.get(r.registrationId);
+          const attempts = (Number(orig?.sheetsSyncAttempts) || 0) + 1;
+          try {
+            await updateDoc(doc(db, COLLECTIONS.REGISTRATIONS, r.registrationId), {
+              sheetsSyncStatus: confirmed ? 'synced' : 'failed',
+              sheetsSyncAttempts: attempts,
+              sheetsSyncError: confirmed ? null : String(r.error || 'Write not confirmed by Google Sheets.').slice(0, 300),
+              ...(confirmed ? { sheetsSyncedAt: serverTimestamp() } : {}),
+            });
+          } catch (fsErr) {
+            console.warn('Could not persist sheetsSyncStatus to Firestore:', fsErr);
+          }
+        }
+      }
+    }
+
+    return {
+      processed,
+      synced,
+      failed,
+      results: allResults,
+    };
+  } catch (apiErr) {
+    if (apiErr?.code === 'sheets-not-configured') {
+      throw apiErr;
+    }
+    // Optional fallback to Firebase Cloud Function ONLY if Vercel endpoint itself is unavailable (e.g., local Vite dev)
+    if (apiErr?.message === 'VERCEL_API_UNAVAILABLE') {
+      const ids = Array.from(recordMap.keys());
+      const fn = httpsCallable(getCloudFunctions(), 'retrySheetsSync');
+      const res = await fn({ registrationIds: ids });
+      return res.data;
+    }
+    throw apiErr;
+  }
 }
 
 /**
@@ -502,6 +741,18 @@ export async function updateRegistrationStatus(registrationId, newStatus) {
   );
 
   await batch.commit();
+
+  // Best-effort real-time sync of updated verification status to Google Sheets
+  if (auth?.currentUser) {
+    try {
+      const snap = await getDoc(regRef);
+      if (snap.exists()) {
+        await retryGoogleSheetsSync([{ id: snap.id, ...snap.data() }]);
+      }
+    } catch {
+      // Non-fatal: status is saved in Firestore and can be retried from Sheets Sync tab
+    }
+  }
 }
 
 export async function verifyRegistrationById(rawInput) {

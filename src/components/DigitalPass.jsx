@@ -327,8 +327,16 @@ export default function DigitalPass({ registration, settings, onRegisterAnother,
               Opens public verification link (ID only)
             </p>
             {syncStatus && (
-              <span className="mt-2.5 inline-flex items-center gap-1 rounded-full bg-white/10 border border-white/15 px-2.5 py-0.5 text-[10px] font-semibold text-sky-100">
-                Report Sync: {syncStatus.toUpperCase()}
+              <span
+                className={`mt-2.5 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                  syncStatus === 'synced'
+                    ? 'bg-emerald-500/20 border-emerald-300/40 text-emerald-200'
+                    : syncStatus === 'failed'
+                    ? 'bg-amber-500/20 border-amber-300/40 text-amber-200'
+                    : 'bg-white/10 border-white/15 text-sky-100'
+                }`}
+              >
+                Sheet Sync: {syncStatus.toUpperCase()}
               </span>
             )}
           </div>

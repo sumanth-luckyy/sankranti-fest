@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -10,13 +10,19 @@ import {
   TicketCheck,
   Database,
   Loader2,
+  Wifi,
+  WifiOff,
+  UploadCloud,
 } from 'lucide-react';
 import { DEPARTMENTS } from '../../config/festivalDefaults';
 import {
   exportRegistrationsToExcel,
   filterRegistrationsByDateRange,
 } from '../../lib/excelExport';
-import { retryGoogleSheetsSync } from '../../lib/firestoreService';
+import {
+  checkGoogleSheetsStatus,
+  retryGoogleSheetsSync,
+} from '../../lib/firestoreService';
 
 const SYNC_BADGES = {
   synced: { label: 'Synced', cls: 'bg-emerald-100 text-emerald-800', icon: CheckCircle2 },
@@ -24,10 +30,15 @@ const SYNC_BADGES = {
   failed: { label: 'Failed', cls: 'bg-red-100 text-red-700', icon: AlertTriangle },
 };
 
-function formatShortDate(ts) {
-  if (!ts) return '—';
+function toDateObj(ts) {
+  if (!ts) return null;
   const d = typeof ts.toDate === 'function' ? ts.toDate() : ts.seconds ? new Date(ts.seconds * 1000) : new Date(ts);
-  if (Number.isNaN(d.getTime())) return '—';
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatShortDate(ts) {
+  const d = toDateObj(ts);
+  if (!d) return '—';
   return d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
@@ -39,7 +50,29 @@ export default function AdminDataManagement({ registrations, events, settings })
   const [syncFilter, setSyncFilter] = useState('');
   const [retryingId, setRetryingId] = useState(null);
   const [retryingAll, setRetryingAll] = useState(false);
+  const [manualSyncing, setManualSyncing] = useState(false);
+  const [connStatus, setConnStatus] = useState({ checking: true, configured: false, connected: false, mode: 'none', error: '' });
   const [feedback, setFeedback] = useState({ type: '', text: '' });
+
+  const refreshConnectionStatus = useCallback(async () => {
+    setConnStatus((prev) => ({ ...prev, checking: true }));
+    try {
+      const status = await checkGoogleSheetsStatus();
+      setConnStatus({ checking: false, ...status });
+    } catch (err) {
+      setConnStatus({
+        checking: false,
+        configured: false,
+        connected: false,
+        mode: 'none',
+        error: err?.message || 'Unable to check Google Sheets connection.',
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshConnectionStatus();
+  }, [refreshConnectionStatus]);
 
   const stats = useMemo(() => {
     const total = registrations.length;
@@ -47,7 +80,18 @@ export default function AdminDataManagement({ registrations, events, settings })
     const synced = registrations.filter((r) => r.sheetsSyncStatus === 'synced').length;
     const failed = registrations.filter((r) => r.sheetsSyncStatus === 'failed').length;
     const pending = total - synced - failed;
-    return { total, passes, synced, pending, failed };
+
+    let lastSyncedDate = null;
+    for (const r of registrations) {
+      if (r.sheetsSyncStatus === 'synced' && r.sheetsSyncedAt) {
+        const d = toDateObj(r.sheetsSyncedAt);
+        if (d && (!lastSyncedDate || d > lastSyncedDate)) {
+          lastSyncedDate = d;
+        }
+      }
+    }
+
+    return { total, passes, synced, pending, failed, lastSyncedDate };
   }, [registrations]);
 
   const exportRows = useMemo(() => {
@@ -63,21 +107,23 @@ export default function AdminDataManagement({ registrations, events, settings })
     return registrations.filter((r) => (r.sheetsSyncStatus || 'pending') === syncFilter);
   }, [registrations, syncFilter]);
 
-  const handleRetryOne = async (registrationId) => {
+  const handleRetryOne = async (record) => {
+    const registrationId = record.registrationId || record.id;
     setRetryingId(registrationId);
     setFeedback({ type: '', text: '' });
     try {
-      const res = await retryGoogleSheetsSync([registrationId]);
-      if (res?.synced > 0) {
-        setFeedback({ type: 'success', text: `Successfully synced ${registrationId} to Google Sheets.` });
+      const res = await retryGoogleSheetsSync([record]);
+      if (res?.synced > 0 && res?.failed === 0) {
+        setFeedback({ type: 'success', text: `Sync Successful: Google Sheets confirmed ${registrationId}.` });
       } else {
-        const errText = res?.results?.[0]?.error || 'Sync failed — check Cloud Functions logs and secrets.';
+        const errText = res?.results?.[0]?.error || 'Sync failed — Google Sheets did not confirm the write.';
         setFeedback({ type: 'error', text: `${registrationId}: ${errText}` });
       }
+      refreshConnectionStatus();
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err?.message || 'Cloud Function retrySheetsSync is not deployed or unreachable.',
+        text: err?.message || 'Could not reach Google Sheets sync backend.',
       });
     } finally {
       setRetryingId(null);
@@ -85,11 +131,11 @@ export default function AdminDataManagement({ registrations, events, settings })
   };
 
   const handleRetryAllFailed = async () => {
-    const targetIds = registrations
-      .filter((r) => r.sheetsSyncStatus === 'failed' || r.sheetsSyncStatus === 'pending' || !r.sheetsSyncStatus)
-      .map((r) => r.registrationId || r.id);
+    const targets = registrations.filter(
+      (r) => r.sheetsSyncStatus === 'failed' || r.sheetsSyncStatus === 'pending' || !r.sheetsSyncStatus
+    );
 
-    if (targetIds.length === 0) {
+    if (targets.length === 0) {
       setFeedback({ type: 'info', text: 'No failed or pending registrations to retry.' });
       return;
     }
@@ -97,18 +143,58 @@ export default function AdminDataManagement({ registrations, events, settings })
     setRetryingAll(true);
     setFeedback({ type: '', text: '' });
     try {
-      const res = await retryGoogleSheetsSync(targetIds);
-      setFeedback({
-        type: res?.failed > 0 ? 'error' : 'success',
-        text: `Processed ${res?.processed || 0}: ${res?.synced || 0} synced, ${res?.failed || 0} failed.`,
-      });
+      const res = await retryGoogleSheetsSync(targets);
+      if (res?.failed > 0 || !res?.synced) {
+        setFeedback({
+          type: 'error',
+          text: `Processed ${res?.processed || 0}: ${res?.synced || 0} confirmed, ${res?.failed || 0} failed. Check connection status and row errors.`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Sync Successful: Google Sheets confirmed ${res.synced} of ${res.processed} record(s).`,
+        });
+      }
+      refreshConnectionStatus();
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err?.message || 'Could not reach retrySheetsSync Cloud Function. Deploy functions first.',
+        text: err?.message || 'Could not reach Google Sheets sync backend.',
       });
     } finally {
       setRetryingAll(false);
+    }
+  };
+
+  const handleManualSyncAll = async () => {
+    if (registrations.length === 0) {
+      setFeedback({ type: 'info', text: 'No registrations available to sync.' });
+      return;
+    }
+
+    setManualSyncing(true);
+    setFeedback({ type: '', text: '' });
+    try {
+      const res = await retryGoogleSheetsSync(registrations);
+      if (res?.failed > 0 || !res?.synced) {
+        setFeedback({
+          type: 'error',
+          text: `Manual sync finished with errors: ${res?.synced || 0} confirmed, ${res?.failed || 0} failed out of ${res?.processed || 0}.`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Sync Successful: Google Sheets confirmed all ${res.synced} registration(s) with no duplicates.`,
+        });
+      }
+      refreshConnectionStatus();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Manual sync failed — Google Sheets backend is unreachable or unconfigured.',
+      });
+    } finally {
+      setManualSyncing(false);
     }
   };
 
@@ -153,14 +239,105 @@ export default function AdminDataManagement({ registrations, events, settings })
 
           <button
             type="button"
+            onClick={handleManualSyncAll}
+            disabled={manualSyncing || retryingAll || registrations.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-xs font-bold text-white shadow-sm transition-colors disabled:opacity-50"
+          >
+            {manualSyncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
+            Manual Sync All ({registrations.length})
+          </button>
+
+          <button
+            type="button"
             onClick={handleRetryAllFailed}
-            disabled={retryingAll || (stats.failed === 0 && stats.pending === 0)}
+            disabled={retryingAll || manualSyncing || (stats.failed === 0 && stats.pending === 0)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#042f8a] hover:bg-orange-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition-colors disabled:opacity-50"
           >
             {retryingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
             Retry Failed / Pending ({stats.failed + stats.pending})
           </button>
         </div>
+      </div>
+
+      {/* Live Google Sheets Connection Status Card */}
+      <div
+        className={`rounded-2xl border p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+          connStatus.checking
+            ? 'bg-slate-50 border-slate-200'
+            : connStatus.connected
+            ? 'bg-emerald-50/80 border-emerald-200'
+            : !connStatus.configured
+            ? 'bg-amber-50/90 border-amber-200'
+            : 'bg-red-50/90 border-red-200'
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          <span
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+              connStatus.checking
+                ? 'bg-slate-200 text-slate-600'
+                : connStatus.connected
+                ? 'bg-emerald-600 text-white'
+                : !connStatus.configured
+                ? 'bg-amber-500 text-white'
+                : 'bg-red-600 text-white'
+            }`}
+          >
+            {connStatus.checking ? (
+              <Loader2 className="h-5 w-5 animate-spin" />
+            ) : connStatus.connected ? (
+              <Wifi className="h-5 w-5" />
+            ) : (
+              <WifiOff className="h-5 w-5" />
+            )}
+          </span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-extrabold text-slate-900">
+                Google Sheets Status:{' '}
+                {connStatus.checking
+                  ? 'Checking…'
+                  : connStatus.connected
+                  ? 'Connected'
+                  : !connStatus.configured
+                  ? 'Not Configured'
+                  : 'Connection Error'}
+              </p>
+              {connStatus.mode && connStatus.mode !== 'none' && (
+                <span className="rounded-full bg-white/80 border border-slate-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-700">
+                  {connStatus.mode === 'service_account' ? 'Sheets API v4' : 'Apps Script Webhook'}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-700 mt-0.5">
+              Last Successful Sync:{' '}
+              <strong>
+                {stats.lastSyncedDate
+                  ? formatShortDate(stats.lastSyncedDate)
+                  : 'Never'}
+              </strong>
+              {connStatus.connected && connStatus.sheetName && (
+                <span className="ml-2 text-emerald-800">
+                  · Tab: <strong>{connStatus.sheetName}</strong>
+                  {connStatus.spreadsheetTitle ? ` (${connStatus.spreadsheetTitle})` : ''}
+                </span>
+              )}
+            </p>
+            {!connStatus.checking && !connStatus.connected && connStatus.error && (
+              <p className="text-xs font-medium text-red-700 mt-1">{connStatus.error}</p>
+            )}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={refreshConnectionStatus}
+          disabled={connStatus.checking}
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 px-3.5 py-2 text-xs font-bold text-slate-700 shrink-0 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${connStatus.checking ? 'animate-spin' : ''}`} />
+          Test Connection
+        </button>
       </div>
 
       {/* KPI Row */}
@@ -353,7 +530,7 @@ export default function AdminDataManagement({ registrations, events, settings })
                           <button
                             type="button"
                             disabled={retryingId === id}
-                            onClick={() => handleRetryOne(id)}
+                            onClick={() => handleRetryOne(r)}
                             className="inline-flex items-center gap-1 rounded-lg bg-slate-100 hover:bg-orange-100 hover:text-orange-700 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition-colors disabled:opacity-50"
                           >
                             {retryingId === id ? (
@@ -375,7 +552,7 @@ export default function AdminDataManagement({ registrations, events, settings })
       </div>
 
       <div className="rounded-2xl border border-blue-200 bg-blue-50/80 p-4 text-xs text-blue-950 leading-relaxed">
-        <strong>Security Architecture:</strong> Google Sheets synchronization runs exclusively on the backend via Firebase Cloud Functions (<code className="font-mono">functions/index.js</code>) calling the secret-protected Google Apps Script webhook (<code className="font-mono">google-sheets/Code.gs</code>). Zero service account credentials or API secrets are stored in frontend code. See <code className="font-mono">google-sheets/SETUP.md</code> to deploy.
+        <strong>Security Architecture:</strong> Google Sheets synchronization runs exclusively on the backend via Vercel Serverless Functions (<code className="font-mono">api/sheets-sync.js</code>, <code className="font-mono">api/sheets-status.js</code>) using either a Google Service Account (Sheets API v4) or a secret-protected Google Apps Script webhook (<code className="font-mono">google-sheets/Code.gs</code>). Zero credentials are exposed in frontend code. See <code className="font-mono">google-sheets/SETUP.md</code> for required Vercel environment variables and permissions.
       </div>
     </div>
   );
